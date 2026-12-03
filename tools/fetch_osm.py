@@ -93,7 +93,7 @@ def post(url: str, query: str, timeout: int = 900) -> bytes:
         url,
         data=data,
         headers={
-            "User-Agent": "yangjae-3d/1.0 (personal study project; rudah9471@gmail.com)",
+            "User-Agent": "yangjae-3d/1.0 (personal study project)",
             "Accept-Encoding": "gzip",
         },
     )
