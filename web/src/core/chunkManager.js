@@ -7,6 +7,7 @@
 import * as THREE from 'three';
 import { CFG } from '../config.js';
 
+const RETRY_MS = [300, 1000, 3000, 15000];   // 못 받은 청크를 다시 받기 전에 쉬는 시간(마지막 값은 되풀이)
 const ST_NONE = 0, ST_LOADING = 1, ST_LOADED = 2, ST_BUILT = 3;
 
 function pointInPoly(x, z, poly) {
@@ -140,7 +141,7 @@ export class ChunkManager {
     for (const n of need) {
       if (this.inflight >= this.maxInflight) break;
       const r = this._rec(n.cx, n.cz);
-      if (r.state !== ST_NONE || r.dead) continue;
+      if (r.state !== ST_NONE || performance.now() < (r.retryAt || 0)) continue;
       this._load(r);
     }
 
@@ -179,15 +180,19 @@ export class ChunkManager {
       r.data = data;
       r.state = ST_LOADED;
       r.fails = 0;
+      if (r.dead) { r.dead = false; this.stats.failed--; }
       this.stats.loaded++;
     } catch (e) {
       if (gen !== r.gen) return;
       r.state = ST_NONE;
       r.fails++;
+      // 쉬지 않고 다시 받으면 인터넷이 잠깐 끊긴 사이에 시도를 다 써 버린다
+      r.retryAt = performance.now() + RETRY_MS[Math.min(r.fails, RETRY_MS.length) - 1];
       // 한 번 실패했다고 목록에서 지우면 그 구역이 영구히 비고,
       // 게다가 '필요한 청크'에서도 빠져서 모든 계기판이 정상이라고 답한다.
       // → 몇 번 더 시도하고, 그래도 안 되면 실패로 세어 화면에 드러낸다.
-      if (r.fails >= 4) {
+      // 실패로 센 뒤에도 15초마다 다시 받아 본다 — 인터넷이 돌아오면 채워진다.
+      if (r.fails >= 4 && !r.dead) {
         r.dead = true;
         this.stats.failed++;
         console.warn('청크를 4번 시도했지만 읽지 못했습니다:', r.k, e);
@@ -469,7 +474,7 @@ export class ChunkManager {
     for (const n of this.neededKeys(camPos, radius)) {
       const r = this.chunks.get(n.k);
       if (!r) return false;
-      if (r.dead) continue;              // 못 읽은 청크는 stats.failed 로 드러난다
+      if (r.dead || r.fails >= 2) continue;   // 못 읽은 청크는 기다리지 않는다(뒤에서 계속 받아 보고, 끝내 안 되면 stats.failed 로 드러난다)
       if (r.state !== ST_BUILT) return false;
     }
     return true;

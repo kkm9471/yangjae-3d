@@ -50,7 +50,7 @@ def _run_build(q):
         rec = PLACE.build_place(q, progress=say)
         _job.update(state="done", message=f"완료: {rec['name']}",
                     slug=rec["slug"], name=rec["name"])
-    except Exception as e:
+    except (Exception, SystemExit) as e:     # fetch_osm 은 끝내 실패하면 SystemExit 을 던진다
         log(f"동네 만들기 실패: {e}")
         _job.update(state="error", message=str(e) or "알 수 없는 오류")
 
@@ -99,6 +99,11 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             body = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
         except Exception:
             self._json({"ok": False, "error": "요청을 읽지 못했습니다."}, 400)
+            return
+        # 브라우저는 POST 에 출처를 꼭 붙인다. 남의 웹 페이지가 시킨 것은 거절한다(출처 없는 것은 이 PC의 도구).
+        # 본문을 다 읽은 뒤에 거절해야 한다. 안 읽고 닫으면 윈도우가 답까지 끊어 버린다.
+        if self.headers.get("Origin") not in (None, f"http://127.0.0.1:{PORT}", f"http://localhost:{PORT}"):
+            self._json({"ok": False, "error": "이 화면에서는 동네를 만들 수 없습니다."}, 403)
             return
         q = (body.get("q") or "").strip()
         if not q:

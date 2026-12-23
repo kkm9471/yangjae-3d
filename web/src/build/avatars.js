@@ -74,7 +74,10 @@ export class Avatars {
 
   remove(id) {
     const s = this.slots.get(id);
-    if (s !== undefined) { this.slots.delete(id); this.free.push(s); }
+    if (s !== undefined) {
+      this.slots.delete(id); this.free.push(s);
+      this.mesh.setMatrixAt(s, this._m.makeScale(0, 0, 0));   // 뒤 칸이 남아 있으면 빈 칸도 그려진다 → 크기 0
+    }
     const el = this.tags.get(id);
     if (el) { el.remove(); this.tags.delete(id); }
   }
@@ -93,6 +96,7 @@ export class Avatars {
 
     let n = 0;
     for (const [id, p] of peers) {
+      if (p.fresh) continue;                 // 아직 위치를 모른다 — 원점에 세우지 않는다
       const s = this._slot(id);
       if (s < 0) continue;
       this.walk[s] = p.walked || 0;

@@ -239,7 +239,8 @@ async function main() {
       }
     };
     goEl.onclick = go;
-    qEl.onkeydown = (e) => { if (e.key === 'Enter') go(); };
+    // 주소를 치는 동안 단축키(H·1·2·3)가 듣지 않게 한다. 「동」의 ㅗ 가 H 자리다
+    qEl.onkeydown = (e) => { e.stopPropagation(); if (e.key === 'Enter') go(); };
   }
 
   // 인터넷에 올려 둔 판에는 새 동네를 만드는 파이썬이 없다.
@@ -337,7 +338,7 @@ async function main() {
   // ── HUD ──
   const el = id => document.getElementById(id);
   const bind = (id, fn) => { const e = el(id); if (e) e.onchange = () => fn(e); };
-  bind('t-gen', e => { chunks.groups.gen.visible = e.checked; });
+  bind('t-gen', e => { chunks.groups.gen.visible = e.checked; minimap.showGen = e.checked; });
   bind('t-sign', e => { if (chunks.groups.sign) chunks.groups.sign.visible = e.checked; });
   bind('t-people', e => { chunks.groups.people.visible = e.checked; });
   bind('t-car', e => { chunks.groups.car.visible = e.checked; });
@@ -345,7 +346,6 @@ async function main() {
   bind('t-sound', e => { soundOn = e.checked; foley.setEnabled(soundOn); });
   bind('t-map', e => { document.getElementById('nav').style.display = e.checked ? 'flex' : 'none'; });
   bind('t-bob', e => { CFG.bobScale = e.checked ? 1 : 0; });
-  bind('t-gen', e => { minimap.showGen = e.checked; });
   const vd = el('vd'); vd.oninput = () => {
     CFG.viewRadius = Number(vd.value); el('vd-v').textContent = vd.value + ' m';
   };
@@ -469,7 +469,12 @@ async function main() {
     // 이름을 치는 동안 W·A·S·D 가 걷기로 새어 나가면 안 된다
     nick.onkeydown = e => { e.stopPropagation(); if (e.key === 'Enter') nick.blur(); };
     net.connect();
-    addEventListener('beforeunload', () => net.close());
+    // 아무도 안 보는 탭은 연결을 닫고, 다시 보이면 붙는다.
+    // 떠난 화면은 바로 닫는다. 「뒤로」로 되살아날 수 있으므로(pageshow) 영영 닫지는 않는다
+    document.addEventListener('visibilitychange', () => { if (document.hidden) net.sleep(); else net.wake(); });
+    addEventListener('pagehide', () => net.sleep(0));
+    addEventListener('pageshow', () => net.wake());
+    if (document.hidden) net.sleep();
   }
 
   const PLACE_NAME = {};

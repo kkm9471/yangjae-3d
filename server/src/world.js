@@ -14,9 +14,13 @@
 
 const TICK_MS = 3000;          // 이 간격으로 "누가 어느 동네에 있나"를 알려 준다
 const MAX_NAME = 12;           // 이름 길이 제한 (링크를 아는 사람은 누구나 들어온다)
-const IDLE_MS = 45000;         // 이만큼 아무 소식 없으면 끊긴 것으로 본다
+const IDLE_MS = 45000;         // 이만큼 아무 소식 없으면 끊긴 것으로 본다 (살아 있는 화면은 20초마다 PING 을 보낸다)
+const IDLE_OLD_MS = 600000;    // PING 을 모르는 옛 화면은 10분까지 기다린다 (서 있는 사람을 끊지 않으려고)
+const SWEEP_MS = 40 * 60000;   // 아무도 안 움직일 때 조용한 연결을 치우러 깨는 간격 (움직이는 사람이 있으면 그때그때 치운다)
+const PING = '{"t":"k"}';      // 화면(web/src/net/multiplayer.js)과 글자까지 같아야 한다. 서버를 깨우지 않고 자동으로 답한다
 // 돈 상한 (2026-10-31): 주소가 공개돼 있어 누구나 붙을 수 있다. 정상 화면은 초당 8번 이하·한 번에 100바이트 남짓만 보낸다.
 const MAX_PEERS = 30;          // 동시 접속 상한
+const MAX_PER_IP = 6;          // 같은 인터넷 주소에서 여는 연결 상한 (한 사람이 자리를 다 차지하지 못하게)
 const MAX_MSG = 1024;          // 메시지 한 개 크기 상한 (글자 수)
 const RATE = 20, BURST = 40;   // 연결마다 초당 20개 (잠깐 몰아 보내기는 40개까지) — 넘으면 끊는다
 // 접속 출처: 공개 사이트와 이 PC 로컬 서버(127.0.0.1·localhost)만. 출처 머리말이 없는 접속(시험 도구)은 그대로 받는다.
@@ -37,13 +41,36 @@ function num(v, lo, hi) {
   return Math.max(lo, Math.min(hi, n));
 }
 
+/** 연결 수를 셀 주소. IPv6 는 한 집이 뒤쪽을 마음대로 바꾸므로 앞 절반(/64)만 본다.
+ *  이 PC 안에서 돌리는 시험(127.0.0.1)과 주소를 모르는 접속은 세지 않는다. */
+function ipKey(ip) {
+  if (!ip || ip === '127.0.0.1' || ip === '::1') return '';
+  if (!ip.includes(':')) return ip;
+  const [a, b] = ip.split('::');
+  const head = a ? a.split(':') : [], tail = b ? b.split(':') : [];
+  const mid = b === undefined ? [] : Array(Math.max(0, 8 - head.length - tail.length)).fill('0');
+  return [...head, ...mid, ...tail].slice(0, 4).join(':');
+}
+
+// 잠들기(hibernation) 방식: 연결을 state.acceptWebSocket 으로 맡기면, 아무도 말하지 않는 동안
+// 연결은 그대로 둔 채 이 객체만 잠들어 요금이 멈춘다. (server.accept() 는 연결이 있는 내내 깨어 있다)
+// 잠들면 메모리가 지워지므로 사람 정보는 연결에 붙여 두고(serializeAttachment) 깰 때 되살린다.
+// setTimeout·setInterval 은 잠들기를 막으므로 쓰지 않는다. 치우기는 alarm 으로 한다.
 export class World {
   constructor(state, env) {
     this.state = state;
     this.env = env;
-    this.peers = new Map();       // ws → {id, name, slug, x, y, z, yaw, st, seen}
+    this.peers = new Map();       // ws → {id, name, slug, x, y, z, yaw, st, at, seen, ip}
     this.nextId = 1;
     this.lastWhere = 0;
+    for (const ws of state.getWebSockets()) {
+      const p = ws.deserializeAttachment();
+      if (!p) continue;                             // 거절했거나 이미 정리한 연결
+      // 번호는 닫힌 연결 것까지 센다. 곧 올 닫힘 알림이 같은 번호를 받은 새 사람을 지우지 않게
+      this.nextId = Math.max(this.nextId, Number(p.id.slice(1)) + 1);
+      if (ws.readyState !== 3) this.peers.set(ws, p);   // 완전히 닫힌 것만 뺀다. 애매한 상태는 사람으로 두고, 닫힘 알림이나 45초 정리에 맡긴다
+    }
+    state.setWebSocketAutoResponse(new WebSocketRequestResponsePair(PING, PING));
   }
 
   async fetch(request) {
@@ -53,46 +80,82 @@ export class World {
         headers: { 'content-type': 'application/json' },
       });
     }
+    // 같은 화면이 다시 붙은 것이면 그 화면의 옛 연결부터 치운다.
+    // 길이 조용히 끊기면 서버는 옛 연결이 죽은 줄 모른다 → 안 치우면 죽은 연결이 아래 상한의 자리를 차지한다
+    const q = new URL(request.url).searchParams;
+    const key = /^[0-9a-f]{16,32}$/.test(q.get('k') || '') ? q.get('k') : '';
+    if (key) for (const [w, p] of [...this.peers]) if (p.key === key) this.remove(w, p, 1000, 'replaced');
     // 가득 찼으면 오래 조용한 연결부터 정리해 보고, 그래도 가득이면 받지 않는다
     if (this.peers.size >= MAX_PEERS) this.sendWhere(true);
     if (this.peers.size >= MAX_PEERS) return new Response('full', { status: 503 });
+    const ip = ipKey(request.headers.get('CF-Connecting-IP'));
+    if (ip && this.countIp(ip) >= MAX_PER_IP) this.sendWhere(true);
+    const many = !!ip && this.countIp(ip) >= MAX_PER_IP;
+    // 옛 화면은 닫힘 번호를 몰라 1초마다 다시 두드린다 → 받지 않고 거절한다(그러면 15초까지 늦춰 두드린다)
+    if (many && q.get('v') !== '2') return new Response('too many', { status: 429 });
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
-    server.accept();
+    this.state.acceptWebSocket(server);
+    if (many) {
+      // 브라우저는 거절된 까닭을 볼 수 없다 → 받아서 번호(4029)로 알려 주고 바로 닫는다. 목록에는 넣지 않는다
+      server.close(4029, 'too many from one address');
+      return new Response(null, { status: 101, webSocket: client });
+    }
 
     const me = {
       id: 'p' + (this.nextId++), name: '손님', slug: '',
-      x: 0, y: 1.68, z: 0, yaw: 0, st: 0, seen: Date.now(),
-      tok: BURST, tt: Date.now(),
+      x: 0, y: 1.68, z: 0, yaw: 0, st: 0, at: false, seen: Date.now(),   // at = 이 동네에서의 위치를 안다
+      tok: BURST, tt: Date.now(), ip, key,             // ip 와 key 는 남에게 보내지 않는다
     };
     this.peers.set(server, me);
+    server.serializeAttachment(me);
+    if (this.peers.size === 1) this.state.storage.setAlarm(Date.now() + SWEEP_MS);
 
-    server.addEventListener('message', ev => {
-      // 이진·큰 메시지, 너무 잦은 메시지는 정상 화면이 보내지 않는다 → 끊는다
-      const bad = typeof ev.data !== 'string' ? 1003 : ev.data.length > MAX_MSG ? 1009 : !this.allow(me) ? 1008 : 0;
-      if (bad) { try { server.close(bad, 'limit'); } catch { /* 이미 닫힘 */ } this.drop(server, me); return; }
-      try { this.onMessage(server, me, JSON.parse(ev.data)); } catch { /* 깨진 메시지는 무시 */ }
-    });
-    const gone = () => this.drop(server, me);
-    server.addEventListener('close', gone);
-    server.addEventListener('error', gone);
-
-    this.send(server, { t: 'me', id: me.id });
+    this.send(server, { t: 'me', id: me.id, v: 2 });     // v: 화면이 새 서버인지 알아보는 표시
     return new Response(null, { status: 101, webSocket: client });
+  }
+
+  webSocketMessage(ws, data) {
+    const me = this.peers.get(ws);
+    if (!me) return;                                     // 이미 끊은 연결이 남긴 메시지
+    // 이진·큰 메시지, 너무 잦은 메시지는 정상 화면이 보내지 않는다 → 끊는다
+    const bad = typeof data !== 'string' ? 1003 : data.length > MAX_MSG ? 1009 : !this.allow(me) ? 1008 : 0;
+    if (bad) { this.drop(ws, me, bad, 'limit'); return; }
+    try { this.onMessage(ws, me, JSON.parse(data)); } catch { /* 깨진 메시지는 무시 */ }
+    if (this.peers.has(ws)) ws.serializeAttachment(me);
+  }
+
+  webSocketClose(ws) {
+    // 닫힘 때문에 잠에서 깨면 이 연결은 이미 '닫는 중'이라 목록에 없다 → 붙여 둔 정보로 보낸다
+    const me = this.peers.get(ws) || ws.deserializeAttachment();
+    if (me) { this.peers.set(ws, me); this.drop(ws, me); }
+    else try { ws.close(1000); } catch { /* 이미 닫힘 */ }
+  }
+
+  webSocketError(ws) { this.webSocketClose(ws); }
+
+  /** 아무도 안 움직여도 가끔 깨어 조용한 연결을 치운다. 0명이면 다시 예약하지 않는다 */
+  alarm() {
+    if (this.sweep()) this.sendWhere(true);
+    if (this.peers.size) this.state.storage.setAlarm(Date.now() + SWEEP_MS);
+  }
+
+  countIp(ip) {
+    let n = 0;
+    for (const p of this.peers.values()) if (p.ip === ip) n++;
+    return n;
   }
 
   onMessage(ws, me, m) {
     me.seen = Date.now();
     if (m.t === 'hi') {
       me.name = cleanName(m.name);
-      me.slug = typeof m.slug === 'string' ? m.slug.slice(0, 40) : '';
+      const slug = typeof m.slug === 'string' ? m.slug.slice(0, 40) : '';
+      if (slug !== me.slug) me.at = false;
+      me.slug = slug;
+      if (typeof m.x === 'number') this.setPos(me, m);   // 새 화면은 첫인사에 위치를 같이 보낸다
       // 같은 동네 사람들에게 나를 알리고, 나에게는 그들을 알려 준다
-      this.tellOthers(ws, me, { t: 'join', id: me.id, name: me.name });
-      for (const [w, p] of this.peers) {
-        if (w !== ws && p.slug === me.slug) {
-          this.send(ws, { t: 'join', id: p.id, name: p.name });
-        }
-      }
+      this.introduce(ws, me);
       this.sendWhere(true);
       return;
     }
@@ -101,30 +164,48 @@ export class World {
       if (next === me.slug) return;
       this.tellOthers(ws, me, { t: 'left', id: me.id });   // 옛 동네에서 사라지고
       me.slug = next;
-      this.tellOthers(ws, me, { t: 'join', id: me.id, name: me.name });  // 새 동네에 나타난다
-      for (const [w, p] of this.peers) {
-        if (w !== ws && p.slug === me.slug) this.send(ws, { t: 'join', id: p.id, name: p.name });
-      }
+      me.at = false;                                       // 새 동네에서의 위치는 아직 모른다
+      this.introduce(ws, me);                              // 새 동네에 나타난다
       this.sendWhere(true);
       return;
     }
     if (m.t === 'p') {
-      me.x = num(m.x, -20000, 20000);
-      me.y = num(m.y, -200, 4000);
-      me.z = num(m.z, -20000, 20000);
-      me.yaw = num(m.yaw, -100, 100);
-      me.st = m.st === 2 ? 2 : m.st === 1 ? 1 : 0;
+      this.setPos(me, m);
       // 같은 동네 사람에게만 보낸다. 다른 동네는 서로 다른 세계다.
-      const msg = JSON.stringify({
-        t: 'p', id: me.id,
-        x: +me.x.toFixed(2), y: +me.y.toFixed(2), z: +me.z.toFixed(2),
-        yaw: +me.yaw.toFixed(3), st: me.st,
-      });
+      const msg = JSON.stringify(this.posOf(me));
       for (const [w, p] of this.peers) {
         if (w !== ws && p.slug === me.slug) this.raw(w, msg);
       }
       this.sendWhere(false);
       return;
+    }
+  }
+
+  setPos(me, m) {
+    me.x = num(m.x, -20000, 20000);
+    me.y = num(m.y, -200, 4000);
+    me.z = num(m.z, -20000, 20000);
+    me.yaw = num(m.yaw, -100, 100);
+    me.st = m.st === 2 ? 2 : m.st === 1 ? 1 : 0;
+    me.at = true;
+  }
+
+  posOf(p) {
+    return {
+      t: 'p', id: p.id,
+      x: +p.x.toFixed(2), y: +p.y.toFixed(2), z: +p.z.toFixed(2),
+      yaw: +p.yaw.toFixed(3), st: p.st,
+    };
+  }
+
+  /** 같은 동네 사람들과 서로 소개한다. 위치를 알면 같이 보낸다 — 이름만 보내면 원점에 서 있는 것으로 보인다 */
+  introduce(ws, me) {
+    this.tellOthers(ws, me, { t: 'join', id: me.id, name: me.name });
+    if (me.at) this.tellOthers(ws, me, this.posOf(me));
+    for (const [w, p] of this.peers) {
+      if (w === ws || p.slug !== me.slug) continue;
+      this.send(ws, { t: 'join', id: p.id, name: p.name });
+      if (p.at) this.send(ws, this.posOf(p));
     }
   }
 
@@ -138,11 +219,30 @@ export class World {
     return true;
   }
 
-  drop(ws, me) {
-    if (!this.peers.has(ws)) return;
-    this.peers.delete(ws);
-    this.tellOthers(ws, me, { t: 'left', id: me.id });
+  drop(ws, me, code = 1000, why = '') {
+    if (!this.remove(ws, me, code, why)) return;
     this.sendWhere(true);
+  }
+
+  remove(ws, me, code, why) {
+    if (!this.peers.delete(ws)) return false;
+    try { ws.serializeAttachment(null); } catch { /* 이미 닫힘 */ }
+    try { ws.close(code, why); } catch { /* 이미 닫힘 */ }
+    this.tellOthers(ws, me, { t: 'left', id: me.id });
+    if (!this.peers.size) this.state.storage.deleteAlarm();   // 아무도 없으면 깰 일도 남기지 않는다
+    return true;
+  }
+
+  /** 오래 조용한 연결은 정리한다(브라우저가 그냥 죽으면 close 가 안 올 수 있다) */
+  sweep() {
+    const now = Date.now();
+    let n = 0;
+    for (const [w, p] of [...this.peers]) {
+      const ping = this.state.getWebSocketAutoResponseTimestamp(w);   // PING 은 서버를 안 깨우고 시각만 남긴다
+      const seen = Math.max(p.seen, ping ? ping.getTime() : 0);
+      if (now - seen > (ping ? IDLE_MS : IDLE_OLD_MS) && this.remove(w, p, 1000, 'idle')) n++;
+    }
+    return n;
   }
 
   /** 같은 동네의 다른 사람들에게만 */
@@ -160,13 +260,7 @@ export class World {
     if (!force && now - this.lastWhere < TICK_MS) return;
     this.lastWhere = now;
 
-    // 오래 조용한 연결은 정리한다(브라우저가 그냥 죽으면 close 가 안 올 수 있다)
-    for (const [w, p] of [...this.peers]) {
-      if (now - p.seen > IDLE_MS) {
-        try { w.close(1000, 'idle'); } catch { /* 이미 닫힘 */ }
-        this.drop(w, p);
-      }
-    }
+    this.sweep();
 
     const list = [];
     for (const p of this.peers.values()) list.push({ id: p.id, name: p.name, slug: p.slug });

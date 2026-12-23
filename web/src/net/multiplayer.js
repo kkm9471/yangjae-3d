@@ -10,6 +10,10 @@
 const SEND_HZ = 8;              // 내 위치를 보내는 횟수 (초당)
 const SMOOTH = 11;              // 남의 위치를 따라가는 빠르기 (클수록 즉각적이고 덜 부드럽다)
 const RETRY_MAX = 15000;
+const RETRY_MANY = [60000, 60000, 300000];   // 같은 주소에서 너무 많이 열어 거절됐을 때 다시 두드리는 간격(마지막 값은 되풀이)
+const HIDE_GRACE = 30000;       // 탭이 뒤로 간 뒤 이만큼은 연결을 둔다(잠깐 다른 탭을 보고 오는 일)
+const PING_MS = 20000;          // 가만히 있어도 살아 있다고 알리는 간격 (새 서버는 잠든 채 자동으로 답한다)
+const PING = '{"t":"k"}';       // 서버(server/src/world.js)와 글자까지 같아야 한다
 
 export class Multiplayer {
   /**
@@ -36,52 +40,124 @@ export class Multiplayer {
     this._retry = 1000;
     this._closing = false;
     this._lastSent = null;
+    this._me = null;            // update() 가 마지막으로 받은 내 위치
+    this._asleep = false;       // 화면이 안 보여서 연결을 닫아 둔 상태
+    this._hideAt = 0;
+    this._many = 0;             // 잇달아 거절된 횟수
+    this._miss = 0;             // 답을 못 받은 PING 수
+    // 이 화면의 표. 다시 붙을 때 서버가 이 화면의 죽은 옛 연결을 알아보고 치운다. 다른 사람에게는 안 보인다
+    this._key = [...crypto.getRandomValues(new Uint8Array(12))].map(b => b.toString(16).padStart(2, '0')).join('');
   }
 
   get enabled() { return !!this.url; }
   get here() { return this.peers.size; }        // 같은 동네에 있는 사람 수
 
   connect() {
-    if (!this.url || this._closing) return;
+    if (!this.url || this._closing || this._asleep || this.ws) return;
+    clearTimeout(this._retryT);
     this._set('연결중');
     let ws;
-    try { ws = new WebSocket(this.url); } catch { this._retryLater(); return; }
+    try { ws = new WebSocket(this.url + (this.url.includes('?') ? '&' : '?') + 'v=2&k=' + this._key); } catch { this._retryLater(); return; }
     this.ws = ws;
 
     ws.onopen = () => {
+      if (this.ws !== ws) return;          // 붙는 사이에 화면이 닫혔다
       this._retry = 1000;
+      this.peers.clear();                  // 끊긴 사이에 나간 사람이 유령으로 남지 않게. 있는 사람은 서버가 다시 알려 준다
       this._set('연결됨');
-      this._send({ t: 'hi', name: this.name, slug: this.slug });
+      const me = this._me;
+      this._send({ t: 'hi', name: this.name, slug: this.slug, ...me });   // 위치도 같이 — 안 보내면 원점에 서 있는 것으로 보인다
+      this._lastSent = me && { ...me };
+      this._miss = 0;
+      this._answers = false;               // 옛 서버는 PING 에 답하지 않는다 → me 에 v 가 있을 때만 답을 따진다
+      this._ping();
+      this._pingT = setInterval(() => this._ping(), PING_MS);
     };
     ws.onmessage = e => {
+      if (this.ws !== ws) return;
+      this._miss = 0;
       let m; try { m = JSON.parse(e.data); } catch { return; }
       this._onMsg(m);
     };
-    ws.onclose = () => { this.ws = null; this._set('끊김'); this._retryLater(); };
+    ws.onclose = e => {
+      if (this.ws !== ws) return;          // 이쪽에서 닫은 연결
+      this.ws = null;
+      clearInterval(this._pingT);
+      const many = !!e && e.code === 4029;
+      this._set(many ? '같은 인터넷에서 6개까지만 접속됩니다' : '끊김');
+      this._retryLater(many ? RETRY_MANY[Math.min(this._many++, RETRY_MANY.length - 1)] : 0);
+    };
     ws.onerror = () => { /* onclose 가 뒤따른다 */ };
   }
 
   close() {
     this._closing = true;
-    if (this.ws) { try { this.ws.close(); } catch { /* */ } this.ws = null; }
+    this._hang();
+  }
+
+  /** 화면이 안 보이게 됐다. 잠깐 기다렸다가 연결을 닫는다 — 아무도 안 보는 탭이 서버를 붙들지 않게 */
+  sleep(grace = HIDE_GRACE) {
+    if (!this.url || this._asleep) return;
+    clearTimeout(this._hideT);
+    this._hideAt = Date.now() + grace;
+    if (grace > 0) this._hideT = setTimeout(() => this._doze(), grace);
+    else this._doze();
+  }
+
+  /** 화면이 다시 보인다 */
+  wake() {
+    clearTimeout(this._hideT);
+    // 폰은 뒤로 간 탭의 타이머를 멈춘다. 그사이 연결이 죽었을 수 있으니 여유가 지났으면 새로 붙는다
+    if (this._hideAt && Date.now() >= this._hideAt) this._doze();
+    this._hideAt = 0;
+    if (this.ws) return;
+    this._asleep = false;                  // 다시 두드리려고 기다리던 중이어도, 사람이 돌아왔으니 바로 붙어 본다
+    this._retry = 1000;
+    this.connect();
+  }
+
+  /** 살아 있다고 알린다. 두 번 잇달아 답이 없으면 길이 조용히 죽은 것이다 → 버리고 새로 붙는다 */
+  _ping() {
+    if (this._answers && this._miss >= 2) { this._hang(); this.connect(); return; }
+    this._miss++;
+    this._send(PING, true);
+  }
+
+  _doze() { this._asleep = true; this._hang(); }
+
+  _hang() {
+    clearTimeout(this._retryT);
+    clearInterval(this._pingT);
+    const ws = this.ws;
+    this.ws = null;
+    if (ws) { try { ws.close(); } catch { /* */ } }
+    this._set('끊김');
   }
 
   _set(s) { if (this.state !== s) { this.state = s; this.onStatus(s); } }
 
-  _retryLater() {
-    if (this._closing || !this.url) return;
-    setTimeout(() => this.connect(), this._retry);
+  _retryLater(wait = 0) {
+    if (this._closing || this._asleep || !this.url) return;
+    clearTimeout(this._retryT);
+    this._retryT = setTimeout(() => this.connect(), wait || this._retry);
+    if (wait) return;
     this._retry = Math.min(RETRY_MAX, this._retry * 2);
   }
 
-  _send(o) {
+  _send(o, raw) {
     if (this.ws && this.ws.readyState === 1) {
-      try { this.ws.send(JSON.stringify(o)); } catch { /* */ }
+      try { this.ws.send(raw ? o : JSON.stringify(o)); } catch { /* */ }
     }
   }
 
   _onMsg(m) {
-    if (m.t === 'me') { this.myId = m.id; return; }
+    if (m.t === 'me') {
+      this.myId = m.id;
+      this._many = 0;
+      this._answers = !!m.v;
+      if (!m.v) this._lastSent = null;     // 옛 서버는 첫인사 속 위치를 모른다 → 따로 한 번 보낸다
+      return;
+    }
     if (m.t === 'join') {
       if (m.id === this.myId) return;
       if (!this.peers.has(m.id)) {
@@ -114,6 +190,10 @@ export class Multiplayer {
         const p = this.peers.get(q.id);
         if (p && q.name) p.name = q.name;
       }
+      // 이 목록이 정답이다. 여기 없거나 다른 동네로 간 사람은 지운다
+      // (동네를 옮기는 순간 뒤늦게 온 위치 하나가 옛 동네 사람을 되살려 놓는 일이 있다)
+      const here = new Set(this.people.filter(q => q.slug === this.slug && q.id !== this.myId).map(q => q.id));
+      for (const id of [...this.peers.keys()]) if (!here.has(id)) this.peers.delete(id);
       this.onPeople(this.people);
       return;
     }
@@ -125,6 +205,7 @@ export class Multiplayer {
     this.slug = slug;
     this.peers.clear();          // 저쪽 동네 사람들은 여기 없다
     this._send({ t: 'place', slug });
+    this._lastSent = null;       // 새 동네 사람들에게 내 위치를 다시 알린다
   }
 
   setName(name) {
@@ -139,6 +220,7 @@ export class Multiplayer {
    */
   update(dt, me) {
     if (!this.url) return;
+    this._me = me;
 
     // ── 내 위치 보내기 ──
     this._acc += dt;
@@ -176,6 +258,7 @@ export class Multiplayer {
   nearest(x, z) {
     let best = null, bd = Infinity;
     for (const [id, p] of this.peers) {
+      if (p.fresh) continue;               // 아직 위치를 모른다
       const d = Math.hypot(p.cx - x, p.cz - z);
       if (d < bd) { bd = d; best = { id, p, dist: d }; }
     }

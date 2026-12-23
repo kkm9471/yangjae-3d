@@ -162,7 +162,6 @@ export function applyTime(hour, U, bloomPass, renderer, opts = {}) {
 
 /** 12.75 → "12:45" */
 export function fmtHour(h) {
-  const hh = Math.floor(h) % 24;
-  const mm = Math.round((h - Math.floor(h)) * 60);
-  return `${String(hh).padStart(2, '0')}:${String(mm === 60 ? 0 : mm).padStart(2, '0')}`;
+  const m = Math.round(h * 60);          // 분으로 먼저 반올림해야 12:59 다음이 12:00 이 되지 않는다
+  return `${String(Math.floor(m / 60) % 24).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
 }
